@@ -1,6 +1,6 @@
 // Plugin-adapter smoke test: drives lib/index.js with a fake DSH host ctx
 // (no real cordis needed) and exercises every registered tool end to end.
-import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat as fsStat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
@@ -47,10 +47,21 @@ const logLines = [];
 const emitted = [];
 // 先以"无 fs 提供者"运行(覆盖回退分支),后面再切到提供者分支
 let useFsProvider = false;
+const readBytesCalls = [];
 const fakeFs = {
   async resolve(raw) { return { displayPath: raw, path: raw }; },
-  async readBytes(target) { return readFile(target.path); },
-  async stat() { return { version: 1 }; },
+  async readBytes(target, _signal, maxBytes) {
+    readBytesCalls.push(maxBytes);
+    return readFile(target.path);
+  },
+  async stat(target) {
+    try {
+      const info = await fsStat(target.path);
+      return { version: 1, type: info.isDirectory() ? 'directory' : 'file', size: info.size };
+    } catch {
+      return { version: 1, type: 'file' };
+    }
+  },
 };
 const ctx = {
   tools: {
@@ -383,6 +394,9 @@ check('缺失文件报错清晰', /文件不存在|not found|ENOENT/.test(missin
 useFsProvider = true;
 const viaFs = await registered.get('office_read').execute({ path: docx }, exec);
 check('经 ctx.fs 提供者读取', viaFs.content.includes('冒烟测试'), viaFs.content.split('\n')[0]);
+// DSH ≥0.3.0 的 readBytes 第三参数 maxBytes 必填:不传会静默读到 0 字节
+check('readBytes 收到了 maxBytes 上限', readBytesCalls.length > 0 && readBytesCalls.every((n) => Number.isFinite(n) && n > 0),
+  `maxBytes 实参: ${JSON.stringify(readBytesCalls)}`);
 check('读取后发出 fs/observed', emitted.some(([n]) => n === 'fs/observed'), `事件 ${emitted.length} 条`);
 
 const rendered = registered.get('office_read').output.render([], { content: 'x' });
@@ -410,6 +424,47 @@ try {
 }
 check('符号链接绕行被拒绝', linkDenied, linkDenied ? '' : '❌ 围栏被绕过');
 await rm(escapeLink, { force: true });
+
+// ---- ctx.sandboxPolicy.additionalWritableRoots(DSH ≥0.3.0 会话级额外可写目录) ----
+// workspace-write 模式下,宿主把本次会话额外授权的目录放进 additionalWritableRoots,
+// 插件围栏必须把它们放行,而不是一律按 workspaceRoot 拒绝。
+{
+  const extraRoot = join(outDir, 'extra-root');
+  await mkdir(extraRoot, { recursive: true });
+  const noop = () => {};
+  const ctx2 = {
+    tools: {
+      register(tool) {
+        this.items = this.items ?? new Map();
+        this.items.set(tool.name, tool);
+        return () => this.items.delete(tool.name);
+      },
+    },
+    get(name) {
+      if (name === 'tools') return ctx2.tools;
+      if (name === 'sandboxPolicy') {
+        return { resolve: () => ({ mode: 'workspace-write', workspaceRoot: join(outDir, 'ws-root'), additionalWritableRoots: [extraRoot] }) };
+      }
+      return undefined;
+    },
+    emit: noop,
+    effect: (fn) => fn(),
+    logger: { info: noop, warn: noop },
+  };
+  const mod2 = await import('../lib/index.js');
+  mod2.apply(ctx2);
+  const extraOk = await ctx2.tools.items.get('office_write_docx')
+    .execute({ path: join(extraRoot, 'in-extra-root.docx'), html: '<p>ok</p>' }, {});
+  check('additionalWritableRoots 内可写', typeof extraOk?.content === 'string' && extraOk.content.length > 0);
+  let extraDenied = false;
+  try {
+    await ctx2.tools.items.get('office_write_docx')
+      .execute({ path: join(homedir(), 'dsh-office-not-allowed.docx'), html: '<p>x</p>' }, {});
+  } catch (err) {
+    extraDenied = /FS_SANDBOX_DENIED|写入被拒绝/.test(String(err?.message));
+  }
+  check('授权范围之外仍被拒绝', extraDenied);
+}
 
 console.log('\n日志: ' + logLines.join(' | '));
 const failed = results.filter((r) => !r.ok);
